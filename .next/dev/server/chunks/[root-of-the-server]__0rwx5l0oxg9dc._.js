@@ -380,7 +380,7 @@ async function POST(request) {
         console.log("Response stop_reason:", response.stop_reason);
         // Find the text content block (skip thinking blocks)
         const textContent = response.content.find((block)=>block.type === "text");
-        const message = textContent?.text || "";
+        const message = (textContent && "text" in textContent ? textContent.text : "") || "";
         console.log("Extracted message length:", message.length);
         // Check if the response contains a sandbox creation request
         const jsonMatch = message.match(/```json\s*\n([\s\S]*?)\n```/);

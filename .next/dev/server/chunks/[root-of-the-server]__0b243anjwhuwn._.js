@@ -299,88 +299,10 @@ var mod = __turbopack_context__.x("zlib", () => require("zlib"));
 
 module.exports = mod;
 }),
-"[project]/app/api/git-push/route.ts [app-route] (ecmascript)", ((__turbopack_context__) => {
-"use strict";
+"[project]/app/api/git-push/route.ts [app-route] (ecmascript)", ((__turbopack_context__, module, exports) => {
 
-__turbopack_context__.s([
-    "POST",
-    ()=>POST
-]);
-var __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f$next$40$16$2e$4$2e$6_$40$opentelemetry$2b$api$40$1$2e$10$2e$0_$40$types$2b$node$40$26$2e$6$2e$6_react$2d$dom$40$19$2e$3$2e$1_react$40$19$2e$3$2e$1_$5f$react$40$19$2e$3$2e$1$2f$node_modules$2f$next$2f$server$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__ = __turbopack_context__.i("[project]/node_modules/.pnpm/next@16.4.6_@opentelemetry+api@1.10.0_@types+node@26.6.6_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/next/server.js [app-route] (ecmascript)");
-var __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f40$vercel$2b$sandbox$40$4$2e$0$2e$0$2f$node_modules$2f40$vercel$2f$sandbox$2f$dist$2f$index$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__$3c$locals$3e$__ = __turbopack_context__.i("[project]/node_modules/.pnpm/@vercel+sandbox@4.0.0/node_modules/@vercel/sandbox/dist/index.js [app-route] (ecmascript) <locals>");
-var __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f40$vercel$2b$sandbox$40$4$2e$0$2e$0$2f$node_modules$2f40$vercel$2f$sandbox$2f$dist$2f$sandbox$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__ = __turbopack_context__.i("[project]/node_modules/.pnpm/@vercel+sandbox@4.0.0/node_modules/@vercel/sandbox/dist/sandbox.js [app-route] (ecmascript)");
-;
-;
-async function POST(request) {
-    try {
-        const { sandboxId, githubRepo } = await request.json();
-        if (!sandboxId || !githubRepo) {
-            return __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f$next$40$16$2e$4$2e$6_$40$opentelemetry$2b$api$40$1$2e$10$2e$0_$40$types$2b$node$40$26$2e$6$2e$6_react$2d$dom$40$19$2e$3$2e$1_react$40$19$2e$3$2e$1_$5f$react$40$19$2e$3$2e$1$2f$node_modules$2f$next$2f$server$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__["NextResponse"].json({
-                error: "Missing sandboxId or githubRepo"
-            }, {
-                status: 400
-            });
-        }
-        console.log("Connecting to sandbox:", sandboxId);
-        // Connect to the existing sandbox using name (not id)
-        const sandbox = await __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f40$vercel$2b$sandbox$40$4$2e$0$2e$0$2f$node_modules$2f40$vercel$2f$sandbox$2f$dist$2f$sandbox$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__["Sandbox"].get({
-            name: sandboxId,
-            token: process.env.VERCEL_TOKEN,
-            teamId: process.env.VERCEL_TEAM_ID,
-            projectId: process.env.VERCEL_PROJECT_ID
-        });
-        // Push to GitHub (commit should already exist)
-        console.log("Pushing to GitHub...");
-        const pushResult = await sandbox.runCommand({
-            cmd: "git",
-            args: [
-                "push",
-                "-u",
-                "origin",
-                "main"
-            ]
-        });
-        if (pushResult.exitCode !== 0) {
-            // Try master branch if main fails
-            const pushMasterResult = await sandbox.runCommand({
-                cmd: "git",
-                args: [
-                    "push",
-                    "-u",
-                    "origin",
-                    "master"
-                ]
-            });
-            if (pushMasterResult.exitCode !== 0) {
-                throw new Error("Failed to push to GitHub. Make sure the repository exists and you have access.");
-            }
-        }
-        console.log("Successfully pushed to GitHub!");
-        // Get commit hash
-        const hashResult = await sandbox.runCommand({
-            cmd: "git",
-            args: [
-                "rev-parse",
-                "HEAD"
-            ]
-        });
-        const commitHash = (typeof hashResult.stdout === 'string' ? hashResult.stdout.trim() : String(hashResult.stdout || '').trim()) || "unknown";
-        return __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f$next$40$16$2e$4$2e$6_$40$opentelemetry$2b$api$40$1$2e$10$2e$0_$40$types$2b$node$40$26$2e$6$2e$6_react$2d$dom$40$19$2e$3$2e$1_react$40$19$2e$3$2e$1_$5f$react$40$19$2e$3$2e$1$2f$node_modules$2f$next$2f$server$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__["NextResponse"].json({
-            success: true,
-            commitHash: commitHash.substring(0, 7),
-            message: "Successfully pushed to GitHub"
-        });
-    } catch (error) {
-        console.error("Git push error:", error);
-        const errorMessage = error instanceof Error ? error.message : "Unknown error";
-        return __TURBOPACK__imported__module__$5b$project$5d2f$node_modules$2f2e$pnpm$2f$next$40$16$2e$4$2e$6_$40$opentelemetry$2b$api$40$1$2e$10$2e$0_$40$types$2b$node$40$26$2e$6$2e$6_react$2d$dom$40$19$2e$3$2e$1_react$40$19$2e$3$2e$1_$5f$react$40$19$2e$3$2e$1$2f$node_modules$2f$next$2f$server$2e$js__$5b$app$2d$route$5d$__$28$ecmascript$29$__["NextResponse"].json({
-            error: `Failed to push to GitHub: ${errorMessage}`
-        }, {
-            status: 500
-        });
-    }
-}
+var e = new Error("Could not parse module '[project]/app/api/git-push/route.ts', file not found");
+e.code = 'MODULE_UNPARSABLE';
+throw e;
 }),
 ];
-
-//# sourceMappingURL=%5Broot-of-the-server%5D__0b243anjwhuwn._.js.map
