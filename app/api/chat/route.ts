@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { Sandbox } from "@vercel/sandbox";
+import { getOrCreateSessionId } from "@/lib/session";
+import { getOrCreateSession, getRepositoryBySession, createRepositoryRecord, updateLastSync } from "@/lib/supabase";
+import { createUserRepo, pushFilesToRepo, mergeWithTemplates } from "@/lib/github-sync";
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -57,12 +60,24 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Get or create session for this user
+    const sessionId = await getOrCreateSessionId();
+    await getOrCreateSession(sessionId);
+
+    // Check if user already has a repository
+    const existingRepo = await getRepositoryBySession(sessionId);
+    console.log(
+      existingRepo
+        ? `[AutoSync] Using existing repo: ${existingRepo.repo_name}`
+        : "[AutoSync] No existing repo, will create on first sandbox"
+    );
+
     console.log("Calling Anthropic API with model: claude-sonnet-5-5");
     console.log("Messages:", JSON.stringify(messages, null, 2));
 
     const response = await anthropic.messages.create({
       model: "claude-sonnet-5-5",
-      max_tokens: 8192,
+      max_tokens: 16384,
       system: SYSTEM_PROMPT,
       messages: messages.map((msg: any) => ({
         role: msg.role,
@@ -136,10 +151,59 @@ export async function POST(request: NextRequest) {
 
           // Wait for server to start - Astro typically takes 5-10 seconds
           console.log("Waiting for Astro server to start...");
-          await new Promise(resolve => setTimeout(resolve, 8000));
+          await new Promise((resolve) => setTimeout(resolve, 8000));
 
           sandboxUrl = sandbox.domain(4321);
           console.log("Sandbox created:", sandboxUrl);
+
+          // AUTO-SYNC TO GITHUB
+          // This happens in the background, non-blocking
+          (async () => {
+            try {
+              let repoName: string;
+              let repoUrl: string;
+
+              // Check if repo already exists for this session
+              if (!existingRepo) {
+                // First time - create new GitHub repo
+                console.log("[AutoSync] Creating GitHub repository...");
+                const userPrompt = messages[messages.length - 1]?.content || "Website";
+                const repo = await createUserRepo(userPrompt, sessionId);
+
+                // Save to Supabase
+                await createRepositoryRecord(sessionId, repo.name, repo.htmlUrl, userPrompt, sandboxId);
+
+                repoName = repo.name;
+                repoUrl = repo.htmlUrl;
+                console.log(`[AutoSync] Repository created: ${repoUrl}`);
+              } else {
+                // Use existing repo
+                repoName = existingRepo.repo_name;
+                repoUrl = existingRepo.repo_url;
+                console.log(`[AutoSync] Using existing repo: ${repoUrl}`);
+              }
+
+              // Merge sandbox files with templates
+              const filesToPush = mergeWithTemplates(config.files, messages[messages.length - 1]?.content || "");
+
+              // Push files to GitHub
+              console.log("[AutoSync] Pushing files to GitHub...");
+              await pushFilesToRepo(
+                repoName,
+                filesToPush,
+                existingRepo
+                  ? `Update: ${messages[messages.length - 1]?.content?.substring(0, 50) || "Changes"}`
+                  : "Initial commit from AI Website Builder"
+              );
+
+              // Update last sync timestamp
+              await updateLastSync(sessionId);
+              console.log("[AutoSync] Successfully synced to GitHub");
+            } catch (syncError) {
+              console.error("[AutoSync] Failed to sync to GitHub:", syncError);
+              // Don't fail the request if sync fails
+            }
+          })();
         }
       } catch (parseError) {
         console.error("Failed to parse or create sandbox:", parseError);
@@ -159,13 +223,16 @@ export async function POST(request: NextRequest) {
     console.log("API Response:", {
       messageLength: cleanMessage.length,
       sandboxUrl,
-      sandboxId
+      sandboxId,
+      repoUrl: existingRepo?.repo_url || null,
     });
 
     return NextResponse.json({
       message: cleanMessage,
       sandboxUrl,
-      sandboxId
+      sandboxId,
+      repoUrl: existingRepo?.repo_url || null,
+      repoName: existingRepo?.repo_name || null,
     });
   } catch (error) {
     console.error("Chat API error:", error);
