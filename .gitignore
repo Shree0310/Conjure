@@ -26,6 +26,8 @@ yarn-error.log*
 .cache/
 .eslintcache
 coverage/
+.next/
+.turbo/
 
 # OS
 .DS_Store
