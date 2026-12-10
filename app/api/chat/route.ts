@@ -2,12 +2,58 @@ import { NextRequest, NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { Sandbox } from "@vercel/sandbox";
 import { getOrCreateSessionId } from "@/lib/session";
-import { getOrCreateSession, getRepositoryBySession, createRepositoryRecord, updateLastSync } from "@/lib/supabase";
+import { getOrCreateSession, getRepositoryBySession, createRepositoryRecord, updateLastSync, updateSandboxId } from "@/lib/supabase";
 import { createUserRepo, pushFilesToRepo, mergeWithTemplates } from "@/lib/github-sync";
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
+
+// Sandboxes auto-terminate after this long unless a new message extends them,
+// so an idle preview stops billing within ~10 minutes.
+const SANDBOX_TIMEOUT_MS = 10 * 60 * 1000;
+// Each follow-up message on a reused sandbox buys this much more time.
+const SANDBOX_EXTEND_MS = 5 * 60 * 1000;
+const ASTRO_PORT = 4321;
+
+function sandboxCredentials() {
+  return {
+    token: process.env.VERCEL_TOKEN!,
+    teamId: process.env.VERCEL_TEAM_ID!,
+    projectId: process.env.VERCEL_PROJECT_ID!,
+  };
+}
+
+/**
+ * Returns the session's sandbox if it is still running, so we can write the new
+ * files into it instead of paying for a fresh VM + full npm install.
+ * A sandbox that exists but is no longer running is deleted so it stops
+ * holding storage.
+ */
+async function getRunningSandbox(name: string | null | undefined): Promise<Sandbox | null> {
+  if (!name) return null;
+  try {
+    const sandbox = await Sandbox.get({ ...sandboxCredentials(), name });
+    if (sandbox.status === "running") {
+      await sandbox.extendTimeout(SANDBOX_EXTEND_MS);
+      return sandbox;
+    }
+    console.log(`Sandbox ${name} is ${sandbox.status}; deleting and creating a new one`);
+    await sandbox.delete().catch((err) => console.error(`Failed to delete stale sandbox ${name}:`, err));
+  } catch (err) {
+    console.log(`Sandbox ${name} not reusable:`, err instanceof Error ? err.message : err);
+  }
+  return null;
+}
+
+async function isDevServerUp(sandbox: Sandbox): Promise<boolean> {
+  const check = await sandbox.runCommand({
+    cmd: "sh",
+    args: ["-c", `curl -s -o /dev/null -w '%{http_code}' http://localhost:${ASTRO_PORT}/ || true`],
+  });
+  const code = (await check.stdout()).trim();
+  return code !== "" && code !== "000";
+}
 
 const SYSTEM_PROMPT = `You are an expert Astro web developer. When users ask you to build a website, you create complete Astro projects.
 
@@ -103,35 +149,38 @@ export async function POST(request: NextRequest) {
         const config = JSON.parse(jsonMatch[1]);
 
         if (config.createSandbox && config.files) {
-          console.log("Creating Astro sandbox...");
-
-          // Create the sandbox
-          const sandbox = await Sandbox.create({
-            token: process.env.VERCEL_TOKEN!,
-            teamId: process.env.VERCEL_TEAM_ID!,
-            projectId: process.env.VERCEL_PROJECT_ID!,
-            runtime: "node22",
-            ports: [4321],
-          });
+          // Reuse this session's sandbox if it's still running; otherwise create one.
+          const reused = await getRunningSandbox(existingRepo?.sandbox_id);
+          const sandbox =
+            reused ??
+            (await Sandbox.create({
+              ...sandboxCredentials(),
+              runtime: "node22",
+              ports: [ASTRO_PORT],
+              timeout: SANDBOX_TIMEOUT_MS,
+              // Previews are rebuilt from the generated files, so don't save
+              // disk snapshots: they filled the storage quota before.
+              persistent: false,
+            }));
 
           // Sandbox is identified by name, not id
           sandboxId = sandbox.name;
-          console.log("Sandbox created with name:", sandboxId);
+          console.log(reused ? "Reusing sandbox:" : "Sandbox created with name:", sandboxId);
 
-          // Write all files
           const fileEntries = Object.entries(config.files).map(([path, content]) => ({
             path,
             content: Buffer.from(content as string),
           }));
 
-          // Create necessary directories
-          await sandbox.mkDir("src");
-          await sandbox.mkDir("src/pages");
-          await sandbox.mkDir("public");
+          // Create every directory the generated files need
+          const dirs = [...new Set(["public", ...fileEntries.map((f) => f.path.split("/").slice(0, -1).join("/"))])]
+            .filter(Boolean);
+          await sandbox.runCommand({ cmd: "mkdir", args: ["-p", ...dirs] });
 
-          // Write files
           await sandbox.writeFiles(fileEntries);
 
+          // On a reused sandbox node_modules is already there, so this only
+          // installs whatever changed in package.json (usually nothing).
           console.log("Installing dependencies...");
           const installResult = await sandbox.runCommand({
             cmd: "npm",
@@ -142,19 +191,26 @@ export async function POST(request: NextRequest) {
             throw new Error("npm install failed");
           }
 
-          console.log("Starting Astro dev server...");
-          const devProcess = await sandbox.runCommand({
-            cmd: "npm",
-            args: ["run", "dev"],
-            detached: true,
-          });
+          // A running Astro dev server hot-reloads the new files; only start it
+          // on a fresh sandbox or if it has died.
+          if (!reused || !(await isDevServerUp(sandbox))) {
+            console.log("Starting Astro dev server...");
+            await sandbox.runCommand({ cmd: "npm", args: ["run", "dev"], detached: true });
 
-          // Wait for server to start - Astro typically takes 5-10 seconds
-          console.log("Waiting for Astro server to start...");
-          await new Promise((resolve) => setTimeout(resolve, 8000));
+            // Wait for server to start - Astro typically takes 5-10 seconds
+            console.log("Waiting for Astro server to start...");
+            await new Promise((resolve) => setTimeout(resolve, 8000));
+          }
 
-          sandboxUrl = sandbox.domain(4321);
-          console.log("Sandbox created:", sandboxUrl);
+          sandboxUrl = sandbox.domain(ASTRO_PORT);
+          console.log("Sandbox ready:", sandboxUrl);
+
+          // Remember the new sandbox so the next message reuses it
+          if (existingRepo && !reused) {
+            await updateSandboxId(sessionId, sandboxId).catch((err) =>
+              console.error("Failed to save sandbox id:", err)
+            );
+          }
 
           // AUTO-SYNC TO GITHUB
           // This happens in the background, non-blocking

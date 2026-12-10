@@ -119,6 +119,23 @@ export async function createRepositoryRecord(
 }
 
 /**
+ * Record which sandbox is currently serving this session's preview
+ */
+export async function updateSandboxId(sessionId: string, sandboxId: string): Promise<void> {
+  const { error } = await supabase
+    .from("github_repositories")
+    .update({
+      sandbox_id: sandboxId,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("session_id", sessionId);
+
+  if (error) {
+    throw new Error(`Failed to update sandbox id: ${error.message}`);
+  }
+}
+
+/**
  * Update last sync timestamp for a repository
  */
 export async function updateLastSync(sessionId: string): Promise<void> {
