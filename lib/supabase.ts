@@ -241,3 +241,19 @@ export async function createProjectVersion(version: {
     throw new Error(`Failed to save project version: ${error.message}`);
   }
 }
+
+/** The session's versions, newest first */
+export async function getProjectVersions(sessionId: string, limit = 100): Promise<ProjectVersion[]> {
+  const { data, error } = await supabase
+    .from("project_versions")
+    .select("*")
+    .eq("session_id", sessionId)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    throw new Error(`Failed to load versions: ${error.message}`);
+  }
+
+  return data ?? [];
+}

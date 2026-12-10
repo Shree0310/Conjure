@@ -7,6 +7,36 @@ interface Message {
   content: string;
 }
 
+interface Version {
+  id: string;
+  commitSha: string;
+  prompt: string;
+  summary: string | null;
+  filesChanged: string[];
+  filesDeleted: string[];
+  createdAt: string;
+  commitUrl: string | null;
+}
+
+// Keeping the preview alive: the page checks the sandbox once a minute, and
+// while the user is active it extends the sandbox every 5 minutes. Once they've
+// been idle this long, extensions stop and the sandbox shuts itself down.
+const HEARTBEAT_EVERY_MS = 60 * 1000;
+const EXTEND_EVERY_MS = 5 * 60 * 1000;
+const IDLE_AFTER_MS = 10 * 60 * 1000;
+// The cursor resting over the preview counts as activity (scrolling inside the
+// preview can't be seen from here), but only for this long without other input.
+const HOVER_ACTIVE_MAX_MS = 30 * 60 * 1000;
+
+/** "just now", "12 min ago", "3 h ago", or a date */
+function timeAgo(iso: string): string {
+  const seconds = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
 export default function SplitView() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -18,6 +48,15 @@ export default function SplitView() {
   const [isWaking, setIsWaking] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
   const wakePromise = useRef<Promise<void> | null>(null);
+  const lastActivity = useRef(Date.now());
+  const lastExtend = useRef(Date.now());
+  const pointerOverPreview = useRef(false);
+  const isLoadingRef = useRef(false);
+
+  // Version history panel
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [sandboxUrl, setSandboxUrl] = useState<string | null>(null);
   const [previewContent, setPreviewContent] = useState<string>("");
   const [sandboxId, setSandboxId] = useState<string | null>(null);
@@ -61,6 +100,19 @@ export default function SplitView() {
     console.log("🔍 sandboxId state changed:", sandboxId);
   }, [sandboxId]);
 
+  const loadHistory = async () => {
+    try {
+      const res = await fetch("/api/history", { cache: "no-store" });
+      if (!res.ok) throw new Error(`History failed (${res.status})`);
+      const data = await res.json();
+      setVersions(data.versions ?? []);
+      setHistoryError(null);
+    } catch (error) {
+      console.error("Failed to load history:", error);
+      setHistoryError("Couldn't load the history. Try again in a moment.");
+    }
+  };
+
   /**
    * Starts a new preview sandbox for a site whose sandbox has shut down.
    * Messages sent meanwhile wait for it (see handleSend), so they reuse this
@@ -75,6 +127,7 @@ export default function SplitView() {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `Wake failed (${res.status})`);
         if (data.sandboxUrl) {
+          lastExtend.current = Date.now();
           setSandboxUrl(data.sandboxUrl);
           setSandboxId(data.sandboxId);
           setPreviewVersion((v) => v + 1);
@@ -102,7 +155,10 @@ export default function SplitView() {
 
         setMessages(data.messages ?? []);
         setProjectFiles(data.files ?? {});
-        if (data.repo) setAutoSyncedRepo(data.repo);
+        if (data.repo) {
+          setAutoSyncedRepo(data.repo);
+          loadHistory();
+        }
         if (data.lastSyncedAt) {
           setLastSyncedAt(data.lastSyncedAt);
           setSyncState("synced");
@@ -126,6 +182,70 @@ export default function SplitView() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    isLoadingRef.current = isLoading;
+  }, [isLoading]);
+
+  // Any input in the page (or clicking into the preview, which blurs this
+  // window) counts as the user being active.
+  useEffect(() => {
+    const markActive = () => {
+      lastActivity.current = Date.now();
+    };
+    const events = ["mousemove", "keydown", "pointerdown", "wheel", "blur"] as const;
+    events.forEach((name) => window.addEventListener(name, markActive, { passive: true }));
+    return () => events.forEach((name) => window.removeEventListener(name, markActive));
+  }, []);
+
+  // While a preview is showing: keep its sandbox alive while the user is
+  // active, and switch to "Preview is paused" as soon as it stops, instead of
+  // leaving Vercel's "sandbox was stopped" page in the frame.
+  useEffect(() => {
+    if (!sandboxUrl) return;
+    let cancelled = false;
+
+    const check = async () => {
+      // A chat request in progress manages the sandbox itself
+      if (document.visibilityState !== "visible" || isLoadingRef.current) return;
+      const now = Date.now();
+      const idleFor = now - lastActivity.current;
+      const active = idleFor < IDLE_AFTER_MS || (pointerOverPreview.current && idleFor < HOVER_ACTIVE_MAX_MS);
+      const extend = active && now - lastExtend.current >= EXTEND_EVERY_MS;
+
+      try {
+        const res = await fetch("/api/preview/heartbeat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ extend }),
+        });
+        if (!res.ok || cancelled || isLoadingRef.current) return;
+        const data = await res.json();
+        if (extend) lastExtend.current = now;
+        if (data.running === false) {
+          setSandboxUrl(null);
+          setSandboxId(null);
+        }
+      } catch {
+        // Network hiccup: try again next time
+      }
+    };
+
+    const timer = setInterval(check, HEARTBEAT_EVERY_MS);
+    // Coming back to the tab: check right away (and count it as activity)
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        lastActivity.current = Date.now();
+        check();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [sandboxUrl]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -155,6 +275,7 @@ export default function SplitView() {
           if (watchId !== syncWatchId.current) return;
           setLastSyncedAt(synced);
           setSyncState("synced");
+          loadHistory();
           return;
         }
       } catch {
@@ -241,6 +362,7 @@ export default function SplitView() {
       // If response contains a sandbox URL, update the preview
       if (data.sandboxUrl) {
         console.log("Setting sandboxUrl:", data.sandboxUrl);
+        lastExtend.current = Date.now();
         setSandboxUrl(data.sandboxUrl);
         setPreviewVersion((v) => v + 1);
       }
@@ -424,7 +546,78 @@ export default function SplitView() {
       )} */}
 
       {/* Left Panel - Chat */}
-      <div className="w-1/2 flex flex-col border-r border-slate-800/50 backdrop-blur-xl">
+      <div className="w-1/2 relative flex flex-col border-r border-slate-800/50 backdrop-blur-xl">
+          {/* Version history: a side nav that slides in over the chat */}
+          {isHistoryOpen && (
+            <div className="absolute inset-0 z-30 flex justify-start bg-slate-950/50 backdrop-blur-[1px]" onClick={() => setIsHistoryOpen(false)}>
+              <div
+                className="history-drawer w-[85%] max-w-sm h-full bg-slate-900 border-r border-slate-700/60 shadow-2xl flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-5 py-4 border-b border-slate-700/60 flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Version history</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">Every change saved to GitHub, newest first</p>
+                  </div>
+                  <button
+                    onClick={() => setIsHistoryOpen(false)}
+                    className="text-slate-400 hover:text-white transition-colors"
+                    aria-label="Close history"
+                  >
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                  {historyError ? (
+                    <p className="text-sm text-amber-400">{historyError}</p>
+                  ) : versions.length === 0 ? (
+                    <p className="text-sm text-slate-400 text-center py-8">
+                      No versions yet. Each change you make is saved here once it reaches GitHub.
+                    </p>
+                  ) : (
+                    versions.map((version, index) => (
+                      <div
+                        key={version.id}
+                        className={`rounded-lg p-3 border ${
+                          index === 0 ? "border-purple-600/50 bg-purple-900/20" : "border-slate-700/50 bg-slate-800/40"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <p className="text-sm text-slate-100 line-clamp-2">{version.prompt}</p>
+                          {index === 0 && (
+                            <span className="flex-shrink-0 text-[10px] font-semibold uppercase tracking-wide text-purple-300 bg-purple-800/40 rounded px-1.5 py-0.5">
+                              Current
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-2 flex items-center justify-between text-xs text-slate-400">
+                          <span title={new Date(version.createdAt).toLocaleString()}>
+                            {timeAgo(version.createdAt)} · {version.filesChanged.length} file
+                            {version.filesChanged.length === 1 ? "" : "s"} changed
+                            {version.filesDeleted.length > 0 && ` · ${version.filesDeleted.length} deleted`}
+                          </span>
+                          {version.commitUrl && (
+                            <a
+                              href={version.commitUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-purple-300 hover:text-purple-100 hover:underline"
+                            >
+                              View changes →
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
         {/* Header */}
         <div className="bg-gradient-to-r from-slate-900/80 to-slate-800/80 backdrop-blur-sm px-8 py-6 border-b border-slate-700/50 shadow-lg">
           <div className="flex items-center gap-3 mb-2">
@@ -478,6 +671,23 @@ export default function SplitView() {
                       ? `Last saved ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
                       : "Changes are saved to GitHub automatically"}
               </p>
+              <button
+                onClick={() => {
+                  setIsHistoryOpen(true);
+                  loadHistory();
+                }}
+                className="mt-2 w-full flex items-center justify-between text-xs text-purple-300 hover:text-purple-100 bg-purple-900/30 hover:bg-purple-900/50 rounded-md px-2 py-1.5 transition-colors"
+              >
+                <span className="flex items-center gap-1.5">
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  History
+                </span>
+                <span className="text-purple-400">
+                  {versions.length} version{versions.length === 1 ? "" : "s"} →
+                </span>
+              </button>
             </div>
           )}
 
@@ -730,6 +940,13 @@ export default function SplitView() {
               // when the same sandbox (same URL) is reused.
               key={previewVersion}
               src={sandboxUrl}
+              onMouseEnter={() => {
+                pointerOverPreview.current = true;
+                lastActivity.current = Date.now();
+              }}
+              onMouseLeave={() => {
+                pointerOverPreview.current = false;
+              }}
               className="w-full h-full border-0"
               title="Sandbox Preview"
             />
@@ -767,14 +984,31 @@ export default function SplitView() {
                         {restoreError ? "Couldn\u2019t load your site" : "Preview is paused"}
                       </h3>
                       <p className="text-slate-600 leading-relaxed">{restoreError || wakeError}</p>
+                      {!restoreError && !isLoading && (
+                        <button
+                          onClick={wakePreview}
+                          className="px-5 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-medium hover:bg-slate-700 transition-colors"
+                        >
+                          Try again
+                        </button>
+                      )}
                     </>
                   ) : Object.keys(projectFiles).length > 0 ? (
                     <>
                       <h3 className="text-2xl font-bold text-slate-800">Preview is paused</h3>
                       <p className="text-slate-600 leading-relaxed">
-                        Previews shut down after 10 minutes without changes. Your site is saved. Send your next
-                        change and the preview will start again.
+                        {isLoading
+                          ? "It will start again with the change you just sent."
+                          : "Previews shut down after 10 minutes without activity. Your site is saved."}
                       </p>
+                      {!isLoading && autoSyncedRepo && (
+                        <button
+                          onClick={wakePreview}
+                          className="px-5 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-medium hover:bg-slate-700 transition-colors"
+                        >
+                          Start preview
+                        </button>
+                      )}
                     </>
                   ) : (
                     <>

@@ -1,1 +1,13 @@
 @import "tailwindcss";
+
+/* Version history side nav slides in from the left edge of the chat */
+@keyframes history-drawer-in {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
+}
+.history-drawer {
+  animation: history-drawer-in 200ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .history-drawer { animation: none; }
+}
