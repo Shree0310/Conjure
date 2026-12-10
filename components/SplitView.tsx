@@ -16,6 +16,15 @@ export default function SplitView() {
   const [sandboxId, setSandboxId] = useState<string | null>(null);
   const [loadingMessage, setLoadingMessage] = useState("Thinking...");
   const [lastPrompt, setLastPrompt] = useState<string>("");
+  // Current project files (path -> content). Sent with each message so Claude
+  // only has to return the files it changes.
+  const [projectFiles, setProjectFiles] = useState<Record<string, string>>({});
+  const [previewVersion, setPreviewVersion] = useState(0);
+
+  // GitHub sync status for the repo card
+  const [syncState, setSyncState] = useState<"idle" | "syncing" | "synced" | "failed">("idle");
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const syncWatchId = useRef(0);
 
   // Auto-synced GitHub repo state
   const [autoSyncedRepo, setAutoSyncedRepo] = useState<{
@@ -53,32 +62,68 @@ export default function SplitView() {
     scrollToBottom();
   }, [messages]);
 
-  useEffect(() => {
-    if (!isLoading) return;
+  /**
+   * Polls /api/sync-status until the repo's last sync time reaches
+   * `requestedAt` (the push finished), or gives up after about a minute.
+   * A newer call supersedes an older one.
+   */
+  const watchSync = async (requestedAt: string) => {
+    const watchId = ++syncWatchId.current;
+    setSyncState("syncing");
+    const target = new Date(requestedAt).getTime();
 
-    const loadingMessages = [
-      "Thinking...",
-      "Understanding your request...",
-      "Generating code...",
-      "Creating project structure...",
-      "Building components...",
-      "Setting up configuration...",
-      "Crafting beautiful design...",
-      "Adding final touches...",
-      "Almost ready...",
-    ];
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (watchId !== syncWatchId.current) return;
+      try {
+        const res = await fetch("/api/sync-status", { cache: "no-store" });
+        const { lastSyncedAt: synced } = await res.json();
+        if (synced && new Date(synced).getTime() >= target) {
+          if (watchId !== syncWatchId.current) return;
+          setLastSyncedAt(synced);
+          setSyncState("synced");
+          return;
+        }
+      } catch {
+        // Network hiccup: keep polling
+      }
+    }
+    if (watchId === syncWatchId.current) setSyncState("failed");
+  };
 
-    let currentIndex = 0;
-    setLoadingMessage(loadingMessages[0]);
+  /**
+   * Reads the NDJSON stream from /api/chat: "status" events update the loading
+   * text, and the final "done" event carries the full result.
+   */
+  const readChatStream = async (response: Response) => {
+    if (!response.body) throw new Error("Empty response from server");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
 
-    const interval = setInterval(() => {
-      currentIndex = (currentIndex + 1) % loadingMessages.length;
-      setLoadingMessage(loadingMessages[currentIndex]);
-    }, 3500); // Change message every 3.5 seconds
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    return () => clearInterval(interval);
-  }, [isLoading]);
+      let newline;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
 
+        const event = JSON.parse(line);
+        if (event.type === "status") {
+          setLoadingMessage(event.message);
+        } else if (event.type === "error") {
+          throw new Error(event.error);
+        } else if (event.type === "done") {
+          return event;
+        }
+      }
+    }
+    throw new Error("The connection closed before the response finished");
+  };
 
   const handleSend = async () => {
     if (!input.trim() || isLoading) return;
@@ -87,6 +132,7 @@ export default function SplitView() {
     setMessages((prev) => [...prev, userMessage]);
     setLastPrompt(input); // Save prompt for export
     setInput("");
+    setLoadingMessage("Thinking...");
     setIsLoading(true);
     setExportResult(null); // Clear previous export result
 
@@ -94,7 +140,7 @@ export default function SplitView() {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: [...messages, userMessage] }),
+        body: JSON.stringify({ messages: [...messages, userMessage], files: projectFiles }),
       });
 
       if (!response.ok) {
@@ -102,12 +148,16 @@ export default function SplitView() {
         throw new Error(errorData.error || `API error: ${response.status}`);
       }
 
-      const data = await response.json();
-      console.log("Full API response:", JSON.stringify(data, null, 2));
+      const data = await readChatStream(response);
+      console.log("Chat response:", { ...data, files: Object.keys(data.files || {}) });
+
+      if (data.files) {
+        setProjectFiles(data.files);
+      }
 
       const assistantMessage: Message = {
         role: "assistant",
-        content: data.message,
+        content: data.previewError ? `${data.message}\n\n⚠️ ${data.previewError}` : data.message,
       };
       setMessages((prev) => [...prev, assistantMessage]);
 
@@ -115,6 +165,7 @@ export default function SplitView() {
       if (data.sandboxUrl) {
         console.log("Setting sandboxUrl:", data.sandboxUrl);
         setSandboxUrl(data.sandboxUrl);
+        setPreviewVersion((v) => v + 1);
       }
 
       // If response contains sandbox ID, store it
@@ -133,6 +184,11 @@ export default function SplitView() {
           repoUrl: data.repoUrl,
           repoName: data.repoName,
         });
+      }
+
+      // A GitHub push was queued: show "Syncing..." until it lands
+      if (data.syncRequestedAt) {
+        watchSync(data.syncRequestedAt);
       }
 
       // If response contains preview content, update it
@@ -306,8 +362,22 @@ export default function SplitView() {
           {autoSyncedRepo && (
             <div className="mt-3 bg-gradient-to-br from-purple-900/20 to-purple-800/10 rounded-lg p-3 border border-purple-700/30">
               <div className="flex items-center gap-2 mb-2">
-                <div className="w-2 h-2 bg-purple-500 rounded-full animate-pulse"></div>
-                <h4 className="text-xs font-semibold text-purple-300">Auto-Syncing to GitHub</h4>
+                <div
+                  className={`w-2 h-2 rounded-full ${
+                    syncState === "syncing"
+                      ? "bg-purple-500 animate-pulse"
+                      : syncState === "failed"
+                        ? "bg-amber-500"
+                        : "bg-green-500"
+                  }`}
+                ></div>
+                <h4 className="text-xs font-semibold text-purple-300">
+                  {syncState === "syncing"
+                    ? "Syncing to GitHub..."
+                    : syncState === "failed"
+                      ? "GitHub sync didn't finish"
+                      : "Saved to GitHub"}
+                </h4>
               </div>
               <div className="flex items-center gap-2">
                 <svg className="w-4 h-4 text-purple-400 flex-shrink-0" fill="currentColor" viewBox="0 0 24 24">
@@ -323,7 +393,13 @@ export default function SplitView() {
                 </a>
               </div>
               <p className="text-[10px] text-slate-500 mt-2">
-                Changes are automatically saved to GitHub
+                {syncState === "syncing"
+                  ? "Saving your latest change..."
+                  : syncState === "failed"
+                    ? "Your latest change may not have reached GitHub. Check the repo."
+                    : syncState === "synced" && lastSyncedAt
+                      ? `Last saved ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                      : "Changes are saved to GitHub automatically"}
               </p>
             </div>
           )}
@@ -569,6 +645,9 @@ export default function SplitView() {
         <div className="flex-1 overflow-hidden relative">
           {sandboxUrl ? (
             <iframe
+              // Remount after every update so the preview always reloads, even
+              // when the same sandbox (same URL) is reused.
+              key={previewVersion}
               src={sandboxUrl}
               className="w-full h-full border-0"
               title="Sandbox Preview"

@@ -94,12 +94,17 @@ export async function createUserRepo(prompt: string, sessionId: string): Promise
 export async function pushFilesToRepo(
   repoName: string,
   files: Record<string, string>,
-  commitMessage: string = "Auto-sync from AI Website Builder"
+  commitMessage: string = "Auto-sync from AI Website Builder",
+  deletePaths: string[] = []
 ): Promise<void> {
   const octokit = await getGitHubClient();
   const org = getExportOrg();
 
-  console.log(`[GitHubSync] Pushing ${Object.keys(files).length} files to ${org}/${repoName}`);
+  console.log(
+    `[GitHubSync] Pushing ${Object.keys(files).length} files` +
+      (deletePaths.length ? `, deleting ${deletePaths.length}` : "") +
+      ` to ${org}/${repoName}`
+  );
 
   try {
     // 1. Get refs/heads/main
@@ -120,13 +125,22 @@ export async function pushFilesToRepo(
 
     const baseTreeSha = commitResponse.data.tree.sha;
 
-    // 3. Create a new tree with all files
-    const tree = Object.entries(files).map(([path, content]) => ({
-      path,
-      mode: "100644" as const,
-      type: "blob" as const,
-      content,
-    }));
+    // 3. Create a new tree on top of the current one: changed files get new
+    // content, deleted files get sha: null (which removes them).
+    const tree = [
+      ...Object.entries(files).map(([path, content]) => ({
+        path,
+        mode: "100644" as const,
+        type: "blob" as const,
+        content,
+      })),
+      ...deletePaths.map((path) => ({
+        path,
+        mode: "100644" as const,
+        type: "blob" as const,
+        sha: null,
+      })),
+    ];
 
     const treeResponse = await octokit.request("POST /repos/{owner}/{repo}/git/trees", {
       owner: org,
@@ -167,6 +181,9 @@ export async function pushFilesToRepo(
  * @param prompt Original prompt for README
  * @returns Merged files ready to push
  */
+/** Files the repo always takes from the templates, never from generated code */
+export const TEMPLATE_OWNED_PATHS = ["package.json", "astro.config.mjs", "tsconfig.json", ".gitignore", "README.md"];
+
 export function mergeWithTemplates(userFiles: Record<string, string>, prompt: string): Record<string, string> {
   return {
     ...userFiles,
