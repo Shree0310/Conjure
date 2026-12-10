@@ -1,20 +1,30 @@
 import { NextRequest, NextResponse, after } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
-import { Sandbox } from "@vercel/sandbox";
 import { getOrCreateSessionId } from "@/lib/session";
-import { getOrCreateSession, getRepositoryBySession, createRepositoryRecord, updateLastSync, updateSandboxId } from "@/lib/supabase";
+import {
+  getOrCreateSession,
+  getRepositoryBySession,
+  createRepositoryRecord,
+  updateLastSync,
+  updateSandboxId,
+  saveChatTurn,
+  createProjectVersion,
+} from "@/lib/supabase";
+import {
+  ASTRO_PORT,
+  getRunningSandbox,
+  createPreviewSandbox,
+  writeProjectFiles,
+  installDependencies,
+  isDevServerUp,
+  startDevServer,
+} from "@/lib/preview-sandbox";
 import { createUserRepo, pushFilesToRepo, mergeWithTemplates, TEMPLATE_OWNED_PATHS } from "@/lib/github-sync";
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-// Sandboxes auto-terminate after this long unless a new message extends them,
-// so an idle preview stops billing within ~10 minutes.
-const SANDBOX_TIMEOUT_MS = 10 * 60 * 1000;
-// Each follow-up message on a reused sandbox buys this much more time.
-const SANDBOX_EXTEND_MS = 5 * 60 * 1000;
-const ASTRO_PORT = 4321;
 // Limit on the project files the browser sends back with each message
 const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
 
@@ -37,45 +47,6 @@ type StreamEvent =
       syncRequestedAt: string | null;
     }
   | { type: "error"; error: string };
-
-function sandboxCredentials() {
-  return {
-    token: process.env.VERCEL_TOKEN!,
-    teamId: process.env.VERCEL_TEAM_ID!,
-    projectId: process.env.VERCEL_PROJECT_ID!,
-  };
-}
-
-/**
- * Returns the session's sandbox if it is still running, so we can write the new
- * files into it instead of paying for a fresh VM + full npm install.
- * A sandbox that exists but is no longer running is deleted so it stops
- * holding storage.
- */
-async function getRunningSandbox(name: string | null | undefined): Promise<Sandbox | null> {
-  if (!name) return null;
-  try {
-    const sandbox = await Sandbox.get({ ...sandboxCredentials(), name });
-    if (sandbox.status === "running") {
-      await sandbox.extendTimeout(SANDBOX_EXTEND_MS);
-      return sandbox;
-    }
-    console.log(`Sandbox ${name} is ${sandbox.status}; deleting and creating a new one`);
-    await sandbox.delete().catch((err) => console.error(`Failed to delete stale sandbox ${name}:`, err));
-  } catch (err) {
-    console.log(`Sandbox ${name} not reusable:`, err instanceof Error ? err.message : err);
-  }
-  return null;
-}
-
-async function isDevServerUp(sandbox: Sandbox): Promise<boolean> {
-  const check = await sandbox.runCommand({
-    cmd: "sh",
-    args: ["-c", `curl -s -o /dev/null -w '%{http_code}' http://localhost:${ASTRO_PORT}/ || true`],
-  });
-  const code = (await check.stdout()).trim();
-  return code !== "" && code !== "000";
-}
 
 /** Relative project path with no traversal, e.g. "src/pages/index.astro" */
 function isSafeProjectPath(path: unknown): path is string {
@@ -192,6 +163,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid messages format" }, { status: 400 });
   }
 
+  const lastMessage = messages[messages.length - 1];
+  if (lastMessage?.role !== "user" || typeof lastMessage.content !== "string" || !lastMessage.content.trim()) {
+    return NextResponse.json({ error: "The last message must be the user's" }, { status: 400 });
+  }
+  const userPrompt: string = lastMessage.content;
+  const userMessageAt = new Date().toISOString();
+
   const currentFiles = parseProjectFiles(body.files);
   if (!currentFiles) {
     return NextResponse.json({ error: "Invalid project files" }, { status: 400 });
@@ -234,6 +212,8 @@ export async function POST(request: NextRequest) {
 
       let pendingSync: (() => Promise<void>) | null = null;
       let syncRequestedAt: string | null = null;
+      // Id of the saved reply, so the version row can link to it
+      let assistantMessageId: string | null = null;
 
       try {
         // The repo this response links to: the existing one, or one created below.
@@ -313,17 +293,7 @@ export async function POST(request: NextRequest) {
               send({ type: "status", message: "Preparing preview..." });
               const reused = await getRunningSandbox(existingRepo?.sandbox_id);
               if (!reused) send({ type: "status", message: "Starting a new preview sandbox..." });
-              const sandbox =
-                reused ??
-                (await Sandbox.create({
-                  ...sandboxCredentials(),
-                  runtime: "node22",
-                  ports: [ASTRO_PORT],
-                  timeout: SANDBOX_TIMEOUT_MS,
-                  // Previews are rebuilt from the generated files, so don't save
-                  // disk snapshots: they filled the storage quota before.
-                  persistent: false,
-                }));
+              const sandbox = reused ?? (await createPreviewSandbox());
 
               // Sandbox is identified by name, not id
               sandboxId = sandbox.name;
@@ -331,19 +301,9 @@ export async function POST(request: NextRequest) {
 
               // A reused sandbox already has the other files; a new one needs all of them.
               const toWrite = reused ? changed : projectFiles;
-              const fileEntries = Object.entries(toWrite).map(([path, content]) => ({
-                path,
-                content: Buffer.from(content),
-              }));
-
-              send({
-                type: "status",
-                message: `Updating ${fileEntries.length} file${fileEntries.length === 1 ? "" : "s"}...`,
-              });
-              const dirs = [...new Set(["public", ...fileEntries.map((f) => f.path.split("/").slice(0, -1).join("/"))])]
-                .filter(Boolean);
-              await sandbox.runCommand({ cmd: "mkdir", args: ["-p", ...dirs] });
-              if (fileEntries.length > 0) await sandbox.writeFiles(fileEntries);
+              const fileCount = Object.keys(toWrite).length;
+              send({ type: "status", message: `Updating ${fileCount} file${fileCount === 1 ? "" : "s"}...` });
+              await writeProjectFiles(sandbox, toWrite);
               if (reused && deleted.length > 0) {
                 await sandbox.runCommand({ cmd: "rm", args: ["-f", "--", ...deleted] });
               }
@@ -351,20 +311,14 @@ export async function POST(request: NextRequest) {
               // Dependencies only change when package.json does.
               if (!reused || "package.json" in changed) {
                 send({ type: "status", message: "Installing dependencies..." });
-                const installResult = await sandbox.runCommand({ cmd: "npm", args: ["install"] });
-                if (installResult.exitCode !== 0) {
-                  throw new Error("npm install failed");
-                }
+                await installDependencies(sandbox);
               }
 
               // A running Astro dev server hot-reloads the new files; only start it
               // on a fresh sandbox or if it has died.
               if (!reused || !(await isDevServerUp(sandbox))) {
                 send({ type: "status", message: "Starting the dev server..." });
-                await sandbox.runCommand({ cmd: "npm", args: ["run", "dev"], detached: true });
-
-                // Wait for server to start - Astro typically takes 5-10 seconds
-                await new Promise((resolve) => setTimeout(resolve, 8000));
+                await startDevServer(sandbox);
               }
 
               sandboxUrl = sandbox.domain(ASTRO_PORT);
@@ -379,7 +333,6 @@ export async function POST(request: NextRequest) {
 
               // --- 3. GitHub: make sure a repo exists now (so the response can
               // link it), and push the changes after the response.
-              const userPrompt = String(messages[messages.length - 1]?.content || "Website");
               try {
                 if (!repo) {
                   send({ type: "status", message: "Creating GitHub repository..." });
@@ -403,14 +356,27 @@ export async function POST(request: NextRequest) {
 
                 if (Object.keys(filesToPush).length > 0 || pathsToDelete.length > 0) {
                   syncRequestedAt = new Date().toISOString();
+                  const summary = cleanAssistantMessage(message).substring(0, 500) || null;
                   pendingSync = async () => {
                     try {
-                      await pushFilesToRepo(
+                      const commitSha = await pushFilesToRepo(
                         repoName,
                         filesToPush,
                         isNew ? "Initial commit from AI Website Builder" : `Update: ${userPrompt.substring(0, 50)}`,
                         pathsToDelete
                       );
+                      // Record the version before marking the sync done, so once the
+                      // browser sees "Saved", the version is already in the history.
+                      await createProjectVersion({
+                        sessionId,
+                        repoName,
+                        commitSha,
+                        messageId: assistantMessageId,
+                        prompt: userPrompt,
+                        summary,
+                        filesChanged: Object.keys(filesToPush),
+                        filesDeleted: pathsToDelete,
+                      }).catch((err) => console.error("[AutoSync] Failed to record version:", err));
                       await updateLastSync(sessionId);
                       console.log("[AutoSync] Successfully synced to GitHub");
                     } catch (syncError) {
@@ -426,9 +392,24 @@ export async function POST(request: NextRequest) {
           }
         }
 
+        // What the user sees, and what gets saved: the reply plus any preview problem
+        const replyText = cleanAssistantMessage(message) || "Done.";
+        const displayMessage = previewError ? `${replyText}\n\n⚠️ ${previewError}` : replyText;
+
+        try {
+          assistantMessageId = await saveChatTurn(
+            sessionId,
+            { content: userPrompt, createdAt: userMessageAt },
+            { content: displayMessage, createdAt: new Date().toISOString() }
+          );
+        } catch (saveError) {
+          // The chat still works; it just won't survive a refresh.
+          console.error("Failed to save chat turn:", saveError);
+        }
+
         send({
           type: "done",
-          message: cleanAssistantMessage(message),
+          message: displayMessage,
           sandboxUrl,
           sandboxId,
           repoUrl: repo?.repoUrl || null,

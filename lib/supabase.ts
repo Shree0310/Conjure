@@ -151,3 +151,93 @@ export async function updateLastSync(sessionId: string): Promise<void> {
     throw new Error(`Failed to update last sync: ${error.message}`);
   }
 }
+
+export interface ChatMessage {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+}
+
+export interface ProjectVersion {
+  id: string;
+  session_id: string;
+  repo_name: string;
+  commit_sha: string;
+  message_id: string | null;
+  prompt: string;
+  summary: string | null;
+  files_changed: string[];
+  files_deleted: string[];
+  created_at: string;
+}
+
+/**
+ * Save one finished chat turn (the user's message and the reply).
+ * Timestamps are passed in so the two rows always sort in the right order.
+ * Returns the assistant message's id so a version can point back to it.
+ */
+export async function saveChatTurn(
+  sessionId: string,
+  user: { content: string; createdAt: string },
+  assistant: { content: string; createdAt: string }
+): Promise<string> {
+  const { data, error } = await supabase
+    .from("chat_messages")
+    .insert([
+      { session_id: sessionId, role: "user", content: user.content, created_at: user.createdAt },
+      { session_id: sessionId, role: "assistant", content: assistant.content, created_at: assistant.createdAt },
+    ])
+    .select("id, role");
+
+  if (error) {
+    throw new Error(`Failed to save chat messages: ${error.message}`);
+  }
+
+  const reply = data.find((row) => row.role === "assistant");
+  if (!reply) throw new Error("Failed to save chat messages: no assistant row returned");
+  return reply.id;
+}
+
+/** The session's chat, oldest first */
+export async function getChatMessages(sessionId: string): Promise<ChatMessage[]> {
+  const { data, error } = await supabase
+    .from("chat_messages")
+    .select("*")
+    .eq("session_id", sessionId)
+    .order("created_at", { ascending: true });
+
+  if (error) {
+    throw new Error(`Failed to load chat messages: ${error.message}`);
+  }
+
+  return data ?? [];
+}
+
+/** Record a commit the builder pushed */
+export async function createProjectVersion(version: {
+  sessionId: string;
+  repoName: string;
+  commitSha: string;
+  messageId: string | null;
+  prompt: string;
+  summary: string | null;
+  filesChanged: string[];
+  filesDeleted: string[];
+}): Promise<void> {
+  const { error } = await supabase.from("project_versions").insert({
+    session_id: version.sessionId,
+    repo_name: version.repoName,
+    commit_sha: version.commitSha,
+    message_id: version.messageId,
+    prompt: version.prompt,
+    summary: version.summary,
+    files_changed: version.filesChanged,
+    files_deleted: version.filesDeleted,
+  });
+
+  if (error) {
+    throw new Error(`Failed to save project version: ${error.message}`);
+  }
+}

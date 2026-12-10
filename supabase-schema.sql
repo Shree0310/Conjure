@@ -1,5 +1,6 @@
 -- Supabase Schema for AI Website Builder
 -- Run this in your Supabase SQL Editor to create the necessary tables
+-- Later migrations live in supabase/migrations/ (run them in order after this file)
 
 -- Enable UUID extension (if not already enabled)
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";

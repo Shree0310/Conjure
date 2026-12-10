@@ -11,6 +11,13 @@ export default function SplitView() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  // True while the saved chat and files are being loaded on page open
+  const [isRestoring, setIsRestoring] = useState(true);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  // Restarting a paused preview after the page loads
+  const [isWaking, setIsWaking] = useState(false);
+  const [wakeError, setWakeError] = useState<string | null>(null);
+  const wakePromise = useRef<Promise<void> | null>(null);
   const [sandboxUrl, setSandboxUrl] = useState<string | null>(null);
   const [previewContent, setPreviewContent] = useState<string>("");
   const [sandboxId, setSandboxId] = useState<string | null>(null);
@@ -53,6 +60,72 @@ export default function SplitView() {
   useEffect(() => {
     console.log("🔍 sandboxId state changed:", sandboxId);
   }, [sandboxId]);
+
+  /**
+   * Starts a new preview sandbox for a site whose sandbox has shut down.
+   * Messages sent meanwhile wait for it (see handleSend), so they reuse this
+   * sandbox instead of starting a second one.
+   */
+  const wakePreview = () => {
+    setIsWaking(true);
+    setWakeError(null);
+    wakePromise.current = (async () => {
+      try {
+        const res = await fetch("/api/preview/wake", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Wake failed (${res.status})`);
+        if (data.sandboxUrl) {
+          setSandboxUrl(data.sandboxUrl);
+          setSandboxId(data.sandboxId);
+          setPreviewVersion((v) => v + 1);
+        }
+      } catch (error) {
+        console.error("Failed to wake preview:", error);
+        setWakeError("Couldn't start the preview. Send your next change and it will start then.");
+      } finally {
+        setIsWaking(false);
+        wakePromise.current = null;
+      }
+    })();
+  };
+
+  // Pick up where this session left off: chat, files, repo and (if it's still
+  // running) the preview.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/project", { cache: "no-store" });
+        if (!res.ok) throw new Error(`Failed to load your project (${res.status})`);
+        const data = await res.json();
+        if (cancelled) return;
+
+        setMessages(data.messages ?? []);
+        setProjectFiles(data.files ?? {});
+        if (data.repo) setAutoSyncedRepo(data.repo);
+        if (data.lastSyncedAt) {
+          setLastSyncedAt(data.lastSyncedAt);
+          setSyncState("synced");
+        }
+        if (data.sandboxUrl) {
+          setSandboxUrl(data.sandboxUrl);
+          setSandboxId(data.sandboxId);
+        } else if (data.repo && Object.keys(data.files ?? {}).length > 0) {
+          // The site exists but its sandbox has shut down: start it again now
+          wakePreview();
+        }
+        if (data.filesError) setRestoreError(data.filesError);
+      } catch (error) {
+        console.error("Restore failed:", error);
+        if (!cancelled) setRestoreError("Couldn't load your previous work. You can still start chatting.");
+      } finally {
+        if (!cancelled) setIsRestoring(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -126,7 +199,7 @@ export default function SplitView() {
   };
 
   const handleSend = async () => {
-    if (!input.trim() || isLoading) return;
+    if (!input.trim() || isLoading || isRestoring) return;
 
     const userMessage: Message = { role: "user", content: input };
     setMessages((prev) => [...prev, userMessage]);
@@ -137,6 +210,12 @@ export default function SplitView() {
     setExportResult(null); // Clear previous export result
 
     try {
+      if (wakePromise.current) {
+        setLoadingMessage("Waiting for the preview to start...");
+        await wakePromise.current;
+        setLoadingMessage("Thinking...");
+      }
+
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -155,10 +234,8 @@ export default function SplitView() {
         setProjectFiles(data.files);
       }
 
-      const assistantMessage: Message = {
-        role: "assistant",
-        content: data.previewError ? `${data.message}\n\n⚠️ ${data.previewError}` : data.message,
-      };
+      // The server already appends any preview problem to the message
+      const assistantMessage: Message = { role: "assistant", content: data.message };
       setMessages((prev) => [...prev, assistantMessage]);
 
       // If response contains a sandbox URL, update the preview
@@ -489,7 +566,11 @@ export default function SplitView() {
 
         {/* Messages */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6 scrollbar-thin scrollbar-thumb-slate-700 scrollbar-track-transparent">
-          {messages.length === 0 ? (
+          {isRestoring ? (
+            <div className="h-full flex items-center justify-center text-slate-400 text-sm">
+              Loading your project...
+            </div>
+          ) : messages.length === 0 ? (
             <div className="h-full flex items-center justify-center">
               <div className="text-center space-y-6 max-w-md">
                 <div className="relative">
@@ -578,12 +659,12 @@ export default function SplitView() {
                 placeholder="Type your message..."
                 className="w-full bg-slate-800/50 text-white placeholder-slate-500 rounded-2xl px-5 py-4 focus:outline-none focus:ring-2 focus:ring-blue-500/50 resize-none border border-slate-700/50 backdrop-blur-sm transition-all duration-200"
                 rows={2}
-                disabled={isLoading}
+                disabled={isLoading || isRestoring}
               />
             </div>
             <button
               onClick={handleSend}
-              disabled={isLoading || !input.trim()}
+              disabled={isLoading || isRestoring || !input.trim()}
               className="bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 disabled:from-slate-700 disabled:to-slate-800 text-white px-8 py-4 rounded-2xl font-semibold transition-all duration-200 disabled:cursor-not-allowed shadow-lg hover:shadow-blue-500/25 disabled:shadow-none self-end border border-blue-500/50 disabled:border-slate-700/50"
             >
               <span className="flex items-center gap-2">
@@ -670,10 +751,39 @@ export default function SplitView() {
                   </div>
                 </div>
                 <div className="space-y-3">
-                  <h3 className="text-2xl font-bold text-slate-800">No Preview Yet</h3>
-                  <p className="text-slate-600 leading-relaxed">
-                    Start a conversation to create and preview your project in real-time
-                  </p>
+                  {isRestoring ? (
+                    <h3 className="text-2xl font-bold text-slate-800">Loading preview...</h3>
+                  ) : isWaking ? (
+                    <>
+                      <h3 className="text-2xl font-bold text-slate-800">Starting your preview...</h3>
+                      <p className="text-slate-600 leading-relaxed">
+                        The preview shut down while you were away. It&apos;s starting again and will be ready in
+                        about half a minute.
+                      </p>
+                    </>
+                  ) : restoreError || wakeError ? (
+                    <>
+                      <h3 className="text-2xl font-bold text-slate-800">
+                        {restoreError ? "Couldn\u2019t load your site" : "Preview is paused"}
+                      </h3>
+                      <p className="text-slate-600 leading-relaxed">{restoreError || wakeError}</p>
+                    </>
+                  ) : Object.keys(projectFiles).length > 0 ? (
+                    <>
+                      <h3 className="text-2xl font-bold text-slate-800">Preview is paused</h3>
+                      <p className="text-slate-600 leading-relaxed">
+                        Previews shut down after 10 minutes without changes. Your site is saved. Send your next
+                        change and the preview will start again.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <h3 className="text-2xl font-bold text-slate-800">No Preview Yet</h3>
+                      <p className="text-slate-600 leading-relaxed">
+                        Start a conversation to create and preview your project in real-time
+                      </p>
+                    </>
+                  )}
                 </div>
               </div>
             </div>

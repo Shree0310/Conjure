@@ -83,6 +83,25 @@ export async function createUserRepo(prompt: string, sessionId: string): Promise
   }
 }
 
+// Pushes to the same repo run one at a time within this server process,
+// so two quick changes commit in the order they were made.
+const repoQueues = new Map<string, Promise<unknown>>();
+
+function runOneAtATime<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = repoQueues.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(task);
+  const tail = run.catch(() => {});
+  repoQueues.set(key, tail);
+  tail.then(() => {
+    if (repoQueues.get(key) === tail) repoQueues.delete(key);
+  });
+  return run;
+}
+
+// How many times to rebuild the commit if main moved while we were pushing
+// (e.g. a push from another server instance landed first)
+const PUSH_ATTEMPTS = 3;
+
 /**
  * Push files to an existing GitHub repository
  * This is called after every user change to sync the state
@@ -90,13 +109,24 @@ export async function createUserRepo(prompt: string, sessionId: string): Promise
  * @param repoName Repository name (without org)
  * @param files Files to push (path -> content)
  * @param commitMessage Commit message
+ * @param deletePaths Files to remove in the same commit
+ * @returns The new commit's SHA
  */
-export async function pushFilesToRepo(
+export function pushFilesToRepo(
   repoName: string,
   files: Record<string, string>,
   commitMessage: string = "Auto-sync from AI Website Builder",
   deletePaths: string[] = []
-): Promise<void> {
+): Promise<string> {
+  return runOneAtATime(repoName, () => pushOnce(repoName, files, commitMessage, deletePaths));
+}
+
+async function pushOnce(
+  repoName: string,
+  files: Record<string, string>,
+  commitMessage: string,
+  deletePaths: string[]
+): Promise<string> {
   const octokit = await getGitHubClient();
   const org = getExportOrg();
 
@@ -106,70 +136,75 @@ export async function pushFilesToRepo(
       ` to ${org}/${repoName}`
   );
 
-  try {
-    // 1. Get refs/heads/main
-    const refResponse = await octokit.request("GET /repos/{owner}/{repo}/git/refs/{ref}", {
-      owner: org,
-      repo: repoName,
-      ref: "heads/main",
-    });
+  // Changed files get new content; deleted files get sha: null (which removes them).
+  const tree = [
+    ...Object.entries(files).map(([path, content]) => ({
+      path,
+      mode: "100644" as const,
+      type: "blob" as const,
+      content,
+    })),
+    ...deletePaths.map((path) => ({
+      path,
+      mode: "100644" as const,
+      type: "blob" as const,
+      sha: null,
+    })),
+  ];
 
-    const latestCommitSha = refResponse.data.object.sha;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // 1. Current tip of main and its tree
+      const refResponse = await octokit.request("GET /repos/{owner}/{repo}/git/refs/{ref}", {
+        owner: org,
+        repo: repoName,
+        ref: "heads/main",
+      });
+      const latestCommitSha = refResponse.data.object.sha;
 
-    // 2. Get the commit to find the tree
-    const commitResponse = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
-      owner: org,
-      repo: repoName,
-      commit_sha: latestCommitSha,
-    });
+      const commitResponse = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
+        owner: org,
+        repo: repoName,
+        commit_sha: latestCommitSha,
+      });
 
-    const baseTreeSha = commitResponse.data.tree.sha;
+      // 2. New tree on top of the current one
+      const treeResponse = await octokit.request("POST /repos/{owner}/{repo}/git/trees", {
+        owner: org,
+        repo: repoName,
+        base_tree: commitResponse.data.tree.sha,
+        tree,
+      });
 
-    // 3. Create a new tree on top of the current one: changed files get new
-    // content, deleted files get sha: null (which removes them).
-    const tree = [
-      ...Object.entries(files).map(([path, content]) => ({
-        path,
-        mode: "100644" as const,
-        type: "blob" as const,
-        content,
-      })),
-      ...deletePaths.map((path) => ({
-        path,
-        mode: "100644" as const,
-        type: "blob" as const,
-        sha: null,
-      })),
-    ];
+      // 3. New commit
+      const newCommitResponse = await octokit.request("POST /repos/{owner}/{repo}/git/commits", {
+        owner: org,
+        repo: repoName,
+        message: commitMessage,
+        tree: treeResponse.data.sha,
+        parents: [latestCommitSha],
+      });
 
-    const treeResponse = await octokit.request("POST /repos/{owner}/{repo}/git/trees", {
-      owner: org,
-      repo: repoName,
-      base_tree: baseTreeSha,
-      tree,
-    });
+      // 4. Move main to it. Without force, GitHub rejects this (422) if main
+      // moved since step 1, so a concurrent push is never overwritten.
+      await octokit.request("PATCH /repos/{owner}/{repo}/git/refs/{ref}", {
+        owner: org,
+        repo: repoName,
+        ref: "heads/main",
+        sha: newCommitResponse.data.sha,
+        force: false,
+      });
 
-    // 4. Create a new commit
-    const newCommitResponse = await octokit.request("POST /repos/{owner}/{repo}/git/commits", {
-      owner: org,
-      repo: repoName,
-      message: commitMessage,
-      tree: treeResponse.data.sha,
-      parents: [latestCommitSha],
-    });
-
-    // 5. Update refs/heads/main to point to new commit
-    await octokit.request("PATCH /repos/{owner}/{repo}/git/refs/{ref}", {
-      owner: org,
-      repo: repoName,
-      ref: "heads/main",
-      sha: newCommitResponse.data.sha,
-    });
-
-    console.log(`[GitHubSync] Successfully pushed ${Object.keys(files).length} files`);
-  } catch (error) {
-    console.error("[GitHubSync] Failed to push files:", error);
-    throw error;
+      console.log(`[GitHubSync] Pushed commit ${newCommitResponse.data.sha.substring(0, 7)} to ${repoName}`);
+      return newCommitResponse.data.sha;
+    } catch (error: any) {
+      if (error?.status === 422 && attempt < PUSH_ATTEMPTS) {
+        console.warn(`[GitHubSync] main moved during push to ${repoName}; retrying (${attempt}/${PUSH_ATTEMPTS})`);
+        continue;
+      }
+      console.error("[GitHubSync] Failed to push files:", error);
+      throw error;
+    }
   }
 }
 
@@ -196,9 +231,12 @@ export function mergeWithTemplates(userFiles: Record<string, string>, prompt: st
   };
 }
 
+const PULL_SKIP_PATHS = ["README.md", ".gitignore"];
+const PULL_CONCURRENCY = 8;
+
 /**
- * Pull files from GitHub repository (for resume flow - Phase 2)
- * This will be used when user returns to continue their work
+ * Pull the project's files from the repo's main branch.
+ * Used to restore the project when the user comes back (e.g. after a refresh).
  *
  * @param repoName Repository name (without org)
  * @returns Files from the repository
@@ -236,24 +274,24 @@ export async function pullFilesFromRepo(repoName: string): Promise<Record<string
       recursive: "true",
     });
 
-    // Fetch each file's content
-    const files: Record<string, string> = {};
+    // Fetch every project file. README and .gitignore are written from the
+    // templates on each export, so they aren't part of the editable project.
+    const blobs = treeResponse.data.tree.filter(
+      (item) => item.type === "blob" && item.path && item.sha && !PULL_SKIP_PATHS.includes(item.path)
+    );
 
-    for (const item of treeResponse.data.tree) {
-      if (item.type === "blob" && item.path) {
-        // Only fetch actual files we care about (src/ and public/)
-        if (item.path.startsWith("src/") || item.path.startsWith("public/")) {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < blobs.length; i += PULL_CONCURRENCY) {
+      await Promise.all(
+        blobs.slice(i, i + PULL_CONCURRENCY).map(async (item) => {
           const blobResponse = await octokit.request("GET /repos/{owner}/{repo}/git/blobs/{file_sha}", {
             owner: org,
             repo: repoName,
             file_sha: item.sha!,
           });
-
-          // Decode base64 content
-          const content = Buffer.from(blobResponse.data.content, "base64").toString("utf-8");
-          files[item.path] = content;
-        }
-      }
+          files[item.path!] = Buffer.from(blobResponse.data.content, "base64").toString("utf-8");
+        })
+      );
     }
 
     console.log(`[GitHubSync] Pulled ${Object.keys(files).length} files from repository`);
