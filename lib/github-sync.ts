@@ -234,62 +234,73 @@ export function mergeWithTemplates(userFiles: Record<string, string>, prompt: st
 const PULL_SKIP_PATHS = ["README.md", ".gitignore"];
 const PULL_CONCURRENCY = 8;
 
-/**
- * Pull the project's files from the repo's main branch.
- * Used to restore the project when the user comes back (e.g. after a refresh).
- *
- * @param repoName Repository name (without org)
- * @returns Files from the repository
- */
-export async function pullFilesFromRepo(repoName: string): Promise<Record<string, string>> {
+/** Project files at a commit: path -> blob SHA (README and .gitignore left out) */
+export async function getCommitFileShas(repoName: string, commitSha: string): Promise<Record<string, string>> {
   const octokit = await getGitHubClient();
   const org = getExportOrg();
 
-  console.log(`[GitHubSync] Pulling files from ${org}/${repoName}`);
+  const commitResponse = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
+    owner: org,
+    repo: repoName,
+    commit_sha: commitSha,
+  });
+
+  const treeResponse = await octokit.request("GET /repos/{owner}/{repo}/git/trees/{tree_sha}", {
+    owner: org,
+    repo: repoName,
+    tree_sha: commitResponse.data.tree.sha,
+    recursive: "true",
+  });
+
+  const shas: Record<string, string> = {};
+  for (const item of treeResponse.data.tree) {
+    if (item.type === "blob" && item.path && item.sha && !PULL_SKIP_PATHS.includes(item.path)) {
+      shas[item.path] = item.sha;
+    }
+  }
+  return shas;
+}
+
+/** The SHA main points at right now */
+export async function getMainSha(repoName: string): Promise<string> {
+  const octokit = await getGitHubClient();
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/git/refs/{ref}", {
+    owner: getExportOrg(),
+    repo: repoName,
+    ref: "heads/main",
+  });
+  return data.object.sha;
+}
+
+/**
+ * Pull the project's files at a commit (main's latest by default).
+ * Used to restore the project when the user comes back (e.g. after a refresh)
+ * and to load an older version when restoring it.
+ *
+ * @param repoName Repository name (without org)
+ * @param commitSha Commit to read; defaults to the tip of main
+ * @returns Files from the repository
+ */
+export async function pullFilesFromRepo(repoName: string, commitSha?: string): Promise<Record<string, string>> {
+  const octokit = await getGitHubClient();
+  const org = getExportOrg();
+
+  console.log(`[GitHubSync] Pulling files from ${org}/${repoName}${commitSha ? ` at ${commitSha.substring(0, 7)}` : ""}`);
 
   try {
-    // Get the latest commit
-    const refResponse = await octokit.request("GET /repos/{owner}/{repo}/git/refs/{ref}", {
-      owner: org,
-      repo: repoName,
-      ref: "heads/main",
-    });
-
-    const commitSha = refResponse.data.object.sha;
-
-    // Get the tree
-    const commitResponse = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
-      owner: org,
-      repo: repoName,
-      commit_sha: commitSha,
-    });
-
-    const treeSha = commitResponse.data.tree.sha;
-
-    // Get the full tree recursively
-    const treeResponse = await octokit.request("GET /repos/{owner}/{repo}/git/trees/{tree_sha}", {
-      owner: org,
-      repo: repoName,
-      tree_sha: treeSha,
-      recursive: "true",
-    });
-
-    // Fetch every project file. README and .gitignore are written from the
-    // templates on each export, so they aren't part of the editable project.
-    const blobs = treeResponse.data.tree.filter(
-      (item) => item.type === "blob" && item.path && item.sha && !PULL_SKIP_PATHS.includes(item.path)
-    );
+    const shas = await getCommitFileShas(repoName, commitSha ?? (await getMainSha(repoName)));
+    const entries = Object.entries(shas);
 
     const files: Record<string, string> = {};
-    for (let i = 0; i < blobs.length; i += PULL_CONCURRENCY) {
+    for (let i = 0; i < entries.length; i += PULL_CONCURRENCY) {
       await Promise.all(
-        blobs.slice(i, i + PULL_CONCURRENCY).map(async (item) => {
+        entries.slice(i, i + PULL_CONCURRENCY).map(async ([path, sha]) => {
           const blobResponse = await octokit.request("GET /repos/{owner}/{repo}/git/blobs/{file_sha}", {
             owner: org,
             repo: repoName,
-            file_sha: item.sha!,
+            file_sha: sha,
           });
-          files[item.path!] = Buffer.from(blobResponse.data.content, "base64").toString("utf-8");
+          files[path] = Buffer.from(blobResponse.data.content, "base64").toString("utf-8");
         })
       );
     }
@@ -300,4 +311,53 @@ export async function pullFilesFromRepo(repoName: string): Promise<Record<string
     console.error("[GitHubSync] Failed to pull files:", error);
     throw error;
   }
+}
+
+/**
+ * Make main look exactly like an earlier commit, by adding a NEW commit on
+ * top of main that reuses that commit's file tree. Nothing is rewritten, so
+ * every later version stays in the history and the restore can be undone.
+ *
+ * @returns The new commit's SHA
+ */
+export function restoreCommit(repoName: string, targetSha: string, commitMessage: string): Promise<string> {
+  return runOneAtATime(repoName, async () => {
+    const octokit = await getGitHubClient();
+    const org = getExportOrg();
+
+    const target = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
+      owner: org,
+      repo: repoName,
+      commit_sha: targetSha,
+    });
+
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const parentSha = await getMainSha(repoName);
+        const newCommit = await octokit.request("POST /repos/{owner}/{repo}/git/commits", {
+          owner: org,
+          repo: repoName,
+          message: commitMessage,
+          tree: target.data.tree.sha,
+          parents: [parentSha],
+        });
+        await octokit.request("PATCH /repos/{owner}/{repo}/git/refs/{ref}", {
+          owner: org,
+          repo: repoName,
+          ref: "heads/main",
+          sha: newCommit.data.sha,
+          force: false,
+        });
+        console.log(`[GitHubSync] Restored ${repoName} to ${targetSha.substring(0, 7)} as ${newCommit.data.sha.substring(0, 7)}`);
+        return newCommit.data.sha;
+      } catch (error: any) {
+        if (error?.status === 422 && attempt < PUSH_ATTEMPTS) {
+          console.warn(`[GitHubSync] main moved during restore of ${repoName}; retrying (${attempt}/${PUSH_ATTEMPTS})`);
+          continue;
+        }
+        console.error("[GitHubSync] Failed to restore commit:", error);
+        throw error;
+      }
+    }
+  });
 }

@@ -257,3 +257,38 @@ export async function getProjectVersions(sessionId: string, limit = 100): Promis
 
   return data ?? [];
 }
+
+/** One version, only if it belongs to this session */
+export async function getProjectVersion(sessionId: string, versionId: string): Promise<ProjectVersion | null> {
+  const { data, error } = await supabase
+    .from("project_versions")
+    .select("*")
+    .eq("session_id", sessionId)
+    .eq("id", versionId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Failed to load version: ${error.message}`);
+  }
+
+  return data;
+}
+
+/** Save a single chat message (e.g. a note that the site was restored). Returns its id. */
+export async function saveChatMessage(
+  sessionId: string,
+  role: "user" | "assistant",
+  content: string
+): Promise<string> {
+  const { data, error } = await supabase
+    .from("chat_messages")
+    .insert({ session_id: sessionId, role, content, created_at: new Date().toISOString() })
+    .select("id")
+    .single();
+
+  if (error) {
+    throw new Error(`Failed to save chat message: ${error.message}`);
+  }
+
+  return data.id;
+}

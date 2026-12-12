@@ -139,6 +139,24 @@ function filePathsInProgress(text: string): string[] {
   return paths;
 }
 
+/**
+ * Joins back-to-back messages from the same side (e.g. a reply followed by a
+ * "Restored the site..." note) so the conversation alternates user/assistant.
+ */
+function mergeSameRoleTurns(
+  messages: { role: "user" | "assistant"; content: string }[]
+): { role: "user" | "assistant"; content: string }[] {
+  const merged: { role: "user" | "assistant"; content: string }[] = [];
+  for (const { role, content } of messages) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === role) last.content += `\n\n${content}`;
+    else merged.push({ role, content });
+  }
+  // The conversation must start with the user
+  while (merged.length > 0 && merged[0].role !== "user") merged.shift();
+  return merged;
+}
+
 function cleanAssistantMessage(message: string): string {
   // Remove the JSON block from the message before sending it to the client
   let clean = message.replace(/```json\s*\n[\s\S]*?\n```/g, "").trim();
@@ -231,10 +249,7 @@ export async function POST(request: NextRequest) {
             { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
             { type: "text", text: currentFilesPrompt(currentFiles) },
           ],
-          messages: messages.map((msg: { role: "user" | "assistant"; content: string }) => ({
-            role: msg.role,
-            content: msg.content,
-          })),
+          messages: mergeSameRoleTurns(messages),
         });
 
         let streamedText = "";
