@@ -3,6 +3,7 @@ import { Sandbox } from "@vercel/sandbox";
 import { getSessionId } from "@/lib/session";
 import { getRepositoryBySession, getChatMessages } from "@/lib/supabase";
 import { pullFilesFromRepo } from "@/lib/github-sync";
+import { getUsageForMessages, type MessageUsage } from "@/lib/observability";
 import { ASTRO_PORT, sandboxCredentials } from "@/lib/preview-sandbox";
 
 /** The preview URL if this session's sandbox is still running, else null */
@@ -35,6 +36,15 @@ export async function GET() {
 
     const [chat, repo] = await Promise.all([getChatMessages(sessionId), getRepositoryBySession(sessionId)]);
 
+    // Token usage per reply; the chat still loads if this can't be read
+    const usage: Record<string, MessageUsage> = await getUsageForMessages(
+      sessionId,
+      chat.filter((m) => m.role === "assistant").map((m) => m.id)
+    ).catch((err) => {
+      console.error("Failed to load message usage:", err);
+      return {};
+    });
+
     let files: Record<string, string> = {};
     let filesError: string | null = null;
     let sandboxUrl: string | null = null;
@@ -53,7 +63,7 @@ export async function GET() {
 
     return NextResponse.json(
       {
-        messages: chat.map(({ role, content }) => ({ role, content })),
+        messages: chat.map(({ id, role, content }) => ({ role, content, usage: usage[id] ?? null })),
         files,
         repo: repo ? { repoUrl: repo.repo_url, repoName: repo.repo_name } : null,
         lastSyncedAt: repo?.last_synced_at ?? null,

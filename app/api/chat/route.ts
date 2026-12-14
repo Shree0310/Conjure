@@ -19,11 +19,23 @@ import {
   isDevServerUp,
   startDevServer,
 } from "@/lib/preview-sandbox";
+import {
+  type BuildRun,
+  type MessageUsage,
+  dailyCostLimitUsd,
+  getSessionCostLast24h,
+  toMessageUsage,
+  recordAiRequest,
+  recordBuildRun,
+  recordSyncResult,
+} from "@/lib/observability";
 import { createUserRepo, pushFilesToRepo, mergeWithTemplates, TEMPLATE_OWNED_PATHS } from "@/lib/github-sync";
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
+
+const CHAT_MODEL = "claude-sonnet-5-5";
 
 // Limit on the project files the browser sends back with each message
 const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
@@ -42,6 +54,8 @@ type StreamEvent =
       repoName: string | null;
       files: ProjectFiles;
       previewError: string | null;
+      // Tokens and estimated cost of this reply (null if Claude wasn't called)
+      usage: MessageUsage | null;
       // Set when a GitHub push was queued: the sync is done once the repo's
       // last_synced_at (see /api/sync-status) is at or after this time.
       syncRequestedAt: string | null;
@@ -205,6 +219,21 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: `Failed to process request: ${errorMessage}` }, { status: 500 });
   }
 
+  // --- Per-session spending cap (rolling 24 hours), so one session or a bot
+  // can't run up the AI bill. If usage can't be read, don't block the user.
+  try {
+    const spent = await getSessionCostLast24h(sessionId);
+    if (spent >= dailyCostLimitUsd()) {
+      console.warn(`[Limit] Session ${sessionId.substring(0, 8)} hit the daily AI limit ($${spent.toFixed(2)})`);
+      return NextResponse.json(
+        { error: "You've reached today's AI usage limit. It resets within 24 hours.", code: "daily_limit" },
+        { status: 429 }
+      );
+    }
+  } catch (limitError) {
+    console.error("[Limit] Could not check AI usage:", limitError);
+  }
+
   // --- GitHub sync runs after the response finishes. `after` must be
   // registered now, inside the request, so the stream hands it the push job
   // (or null) through this promise once it knows what changed.
@@ -233,6 +262,31 @@ export async function POST(request: NextRequest) {
       // Id of the saved reply, so the version row can link to it
       let assistantMessageId: string | null = null;
 
+      // Observability: what this request did, how long each step took, and
+      // what the Claude call used. Saved in `finally`, whatever happens.
+      const requestStart = Date.now();
+      const run: BuildRun = {
+        id: crypto.randomUUID(),
+        sessionId,
+        messageId: null,
+        prompt: userPrompt,
+        status: "error",
+        error: null,
+        sandboxMode: null,
+        filesChanged: 0,
+        filesDeleted: 0,
+        timings: {},
+        syncStatus: null,
+      };
+      let aiCall: Omit<Parameters<typeof recordAiRequest>[0], "sessionId" | "buildRunId"> | null = null;
+      let stepStart = Date.now();
+      const stepMs = () => {
+        const now = Date.now();
+        const ms = now - stepStart;
+        stepStart = now;
+        return ms;
+      };
+
       try {
         // The repo this response links to: the existing one, or one created below.
         let repo: { repoName: string; repoUrl: string; isNew: boolean } | null = existingRepo
@@ -242,8 +296,10 @@ export async function POST(request: NextRequest) {
         // --- 1. Ask Claude, streaming so we can report which file it is writing
         send({ type: "status", message: "Thinking..." });
 
+        const claudeStart = Date.now();
+        let ttftMs: number | null = null;
         const claudeStream = anthropic.messages.stream({
-          model: "claude-sonnet-5-5",
+          model: CHAT_MODEL,
           max_tokens: 32000,
           system: [
             { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
@@ -256,6 +312,7 @@ export async function POST(request: NextRequest) {
         let announcedPaths = 0;
         let announcedWriting = false;
         for await (const event of claudeStream) {
+          if (ttftMs === null && event.type === "content_block_delta") ttftMs = Date.now() - claudeStart;
           if (event.type !== "content_block_delta" || event.delta.type !== "text_delta") continue;
           streamedText += event.delta.text;
 
@@ -271,6 +328,16 @@ export async function POST(request: NextRequest) {
 
         const finalMessage = await claudeStream.finalMessage();
         console.log("Response stop_reason:", finalMessage.stop_reason);
+        run.timings.claudeMs = Date.now() - claudeStart;
+        aiCall = {
+          model: CHAT_MODEL,
+          stopReason: finalMessage.stop_reason,
+          usage: finalMessage.usage,
+          ttftMs,
+          durationMs: run.timings.claudeMs,
+        };
+        // Until the JSON block says otherwise, this was a reply without site changes
+        run.status = finalMessage.stop_reason === "max_tokens" ? "truncated" : "chat_only";
         const message = finalMessage.content
           .filter((block): block is Anthropic.TextBlock => block.type === "text")
           .map((block) => block.text)
@@ -303,12 +370,17 @@ export async function POST(request: NextRequest) {
 
               const changedPaths = Object.keys(changed);
               console.log(`Project update: ${changedPaths.length} changed, ${deleted.length} deleted`);
+              run.filesChanged = changedPaths.length;
+              run.filesDeleted = deleted.length;
 
               // Reuse this session's sandbox if it's still running; otherwise create one.
               send({ type: "status", message: "Preparing preview..." });
+              stepMs();
               const reused = await getRunningSandbox(existingRepo?.sandbox_id);
               if (!reused) send({ type: "status", message: "Starting a new preview sandbox..." });
               const sandbox = reused ?? (await createPreviewSandbox());
+              run.sandboxMode = reused ? "reused" : "created";
+              run.timings.sandboxMs = stepMs();
 
               // Sandbox is identified by name, not id
               sandboxId = sandbox.name;
@@ -322,21 +394,26 @@ export async function POST(request: NextRequest) {
               if (reused && deleted.length > 0) {
                 await sandbox.runCommand({ cmd: "rm", args: ["-f", "--", ...deleted] });
               }
+              run.timings.writeMs = stepMs();
 
               // Dependencies only change when package.json does.
               if (!reused || "package.json" in changed) {
                 send({ type: "status", message: "Installing dependencies..." });
                 await installDependencies(sandbox);
+                run.timings.installMs = stepMs();
               }
 
               // A running Astro dev server hot-reloads the new files; only start it
               // on a fresh sandbox or if it has died.
+              stepMs();
               if (!reused || !(await isDevServerUp(sandbox))) {
                 send({ type: "status", message: "Starting the dev server..." });
                 await startDevServer(sandbox);
+                run.timings.devServerMs = stepMs();
               }
 
               sandboxUrl = sandbox.domain(ASTRO_PORT);
+              run.status = "success";
               console.log("Sandbox ready:", sandboxUrl);
 
               // Remember the new sandbox so the next message reuses it
@@ -350,10 +427,12 @@ export async function POST(request: NextRequest) {
               // link it), and push the changes after the response.
               try {
                 if (!repo) {
+                  stepMs();
                   send({ type: "status", message: "Creating GitHub repository..." });
                   const created = await createUserRepo(userPrompt, sessionId);
                   await createRepositoryRecord(sessionId, created.name, created.htmlUrl, userPrompt, sandboxId);
                   repo = { repoName: created.name, repoUrl: created.htmlUrl, isNew: true };
+                  run.timings.repoMs = stepMs();
                   console.log(`[AutoSync] Repository created: ${created.htmlUrl}`);
                 }
               } catch (repoError) {
@@ -373,6 +452,8 @@ export async function POST(request: NextRequest) {
                   syncRequestedAt = new Date().toISOString();
                   const summary = cleanAssistantMessage(message).substring(0, 500) || null;
                   pendingSync = async () => {
+                    const syncStart = Date.now();
+                    let synced = false;
                     try {
                       const commitSha = await pushFilesToRepo(
                         repoName,
@@ -393,16 +474,22 @@ export async function POST(request: NextRequest) {
                         filesDeleted: pathsToDelete,
                       }).catch((err) => console.error("[AutoSync] Failed to record version:", err));
                       await updateLastSync(sessionId);
+                      synced = true;
                       console.log("[AutoSync] Successfully synced to GitHub");
                     } catch (syncError) {
                       console.error("[AutoSync] Failed to sync to GitHub:", syncError);
                     }
+                    await recordSyncResult(run.id, synced, Date.now() - syncStart).catch((err) =>
+                      console.error("[Observability] Failed to record sync result:", err)
+                    );
                   };
                 }
               }
             }
           } catch (previewErr) {
             console.error("Failed to parse or create sandbox:", previewErr);
+            run.status = "preview_error";
+            run.error = previewErr instanceof Error ? previewErr.message : String(previewErr);
             previewError = "Something went wrong while updating the preview. Please try again.";
           }
         }
@@ -431,13 +518,35 @@ export async function POST(request: NextRequest) {
           repoName: repo?.repoName || null,
           files: projectFiles,
           previewError,
+          usage: aiCall ? toMessageUsage(aiCall.model, aiCall.usage, aiCall.durationMs) : null,
           syncRequestedAt,
         });
       } catch (error) {
         console.error("Chat API error:", error);
         const errorMessage = error instanceof Error ? error.message : "Unknown error";
+        run.status = "error";
+        run.error = errorMessage;
         send({ type: "error", error: `Failed to process request: ${errorMessage}` });
       } finally {
+        // Save the build run before the sync starts, since the sync updates it.
+        // The browser already has its "done" event, so this doesn't delay it.
+        run.timings.totalMs = Date.now() - requestStart;
+        run.syncStatus = pendingSync ? "pending" : null;
+        run.messageId = assistantMessageId;
+        try {
+          await recordBuildRun(run);
+          if (aiCall) await recordAiRequest({ ...aiCall, sessionId, buildRunId: run.id });
+        } catch (observabilityError) {
+          console.error("[Observability] Failed to record request:", observabilityError);
+          // Usage still counts toward the daily limit even if the run row failed
+          if (aiCall) {
+            await recordAiRequest({ ...aiCall, sessionId, buildRunId: null }).catch(() => {});
+          }
+        }
+        console.log(
+          `[Build] ${run.status} in ${run.timings.totalMs}ms` +
+            (aiCall ? ` | ${aiCall.usage.input_tokens} in / ${aiCall.usage.output_tokens} out tokens` : "")
+        );
         resolveSyncJob(pendingSync);
         try {
           controller.close();

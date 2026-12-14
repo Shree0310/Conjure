@@ -2,9 +2,30 @@
 
 import { useState, useRef, useEffect } from "react";
 
+interface MessageUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  durationMs: number | null;
+}
+
 interface Message {
   role: "user" | "assistant";
   content: string;
+  // Tokens and estimated cost of an assistant reply
+  usage?: MessageUsage | null;
+}
+
+/** 26799 -> "26.8k", 709 -> "709" */
+function formatTokens(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+/** Cost with enough precision to be meaningful for cents and fractions of cents */
+function formatCost(usd: number): string {
+  return usd >= 1 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(3)}`;
 }
 
 interface Version {
@@ -98,6 +119,15 @@ export default function SplitView() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Total tokens and estimated cost of the replies in this chat
+  const chatUsageTotal = messages.reduce<{ tokens: number; costUsd: number } | null>((total, m) => {
+    if (!m.usage) return total;
+    return {
+      tokens: (total?.tokens ?? 0) + m.usage.inputTokens + m.usage.outputTokens,
+      costUsd: (total?.costUsd ?? 0) + m.usage.costUsd,
+    };
+  }, null);
 
   // Debug: Monitor sandboxId changes
   useEffect(() => {
@@ -397,11 +427,19 @@ export default function SplitView() {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: [...messages, userMessage], files: projectFiles }),
+        body: JSON.stringify({
+          messages: [...messages, userMessage].map(({ role, content }) => ({ role, content })),
+          files: projectFiles,
+        }),
       });
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({ error: "Unknown error" }));
+        if (errorData.code === "daily_limit") {
+          // Not a bug: show the limit message on its own
+          setMessages((prev) => [...prev, { role: "assistant", content: `⏳ ${errorData.error}` }]);
+          return;
+        }
         throw new Error(errorData.error || `API error: ${response.status}`);
       }
 
@@ -413,7 +451,7 @@ export default function SplitView() {
       }
 
       // The server already appends any preview problem to the message
-      const assistantMessage: Message = { role: "assistant", content: data.message };
+      const assistantMessage: Message = { role: "assistant", content: data.message, usage: data.usage ?? null };
       setMessages((prev) => [...prev, assistantMessage]);
 
       // If response contains a sandbox URL, update the preview
@@ -739,7 +777,17 @@ export default function SplitView() {
               AI Assistant
             </h1>
           </div>
-          <p className="text-slate-400 text-sm ml-6 mb-4">Powered by Claude AI</p>
+          <p className="text-slate-400 text-sm ml-6 mb-4">
+            Powered by Claude AI
+            {chatUsageTotal && (
+              <span
+                className="ml-3 text-xs text-slate-500"
+                title="Estimated from list prices; the Anthropic Console shows the exact bill"
+              >
+                · This chat: {formatTokens(chatUsageTotal.tokens)} tokens · {formatCost(chatUsageTotal.costUsd)}
+              </span>
+            )}
+          </p>
 
           {/* Auto-Synced GitHub Repo */}
           {autoSyncedRepo && (
@@ -937,6 +985,18 @@ export default function SplitView() {
                     }`}
                   >
                     <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                    {msg.usage && (
+                      <p
+                        className="mt-2 pt-2 border-t border-slate-700/50 text-[11px] text-slate-500 font-mono"
+                        title={`Input ${msg.usage.inputTokens.toLocaleString()} · output ${msg.usage.outputTokens.toLocaleString()} · cache read ${msg.usage.cacheReadTokens.toLocaleString()} · cache write ${msg.usage.cacheWriteTokens.toLocaleString()} tokens. Cost is estimated from list prices.`}
+                      >
+                        {formatTokens(msg.usage.inputTokens)} in · {formatTokens(msg.usage.outputTokens)} out
+                        {msg.usage.cacheReadTokens > 0 && ` · ${formatTokens(msg.usage.cacheReadTokens)} cached`}
+                        {" · "}
+                        {formatCost(msg.usage.costUsd)}
+                        {msg.usage.durationMs !== null && ` · ${(msg.usage.durationMs / 1000).toFixed(1)}s`}
+                      </p>
+                    )}
                   </div>
                   {msg.role === "user" && (
                     <div className="w-8 h-8 rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center flex-shrink-0 shadow-lg">

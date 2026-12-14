@@ -10,6 +10,7 @@ What's built, what's next, and what's planned for the AI website builder.
 - **Preview keep-alive:** the preview stays up while the user is active and shows "Preview is paused" with a Start button once it stops.
 - **Phase 1, version history:** a History side nav lists every version with a link to its GitHub diff.
 - **Phase 2, restore a version:** a new commit brings the site back to an older version; the preview, chat and history update.
+- **Observability 1 & 2:** every Claude call is logged with tokens, estimated cost and latency (`ai_requests`); every build is logged with step timings and outcome (`build_runs`); a per-session daily spending cap.
 
 ## Next
 
@@ -33,7 +34,7 @@ What's built, what's next, and what's planned for the AI website builder.
 
 Goal: know what each site costs to build, where time goes, and what breaks.
 
-### 1. AI usage per request (start here)
+### 1. AI usage per request ✅ done
 - A Supabase `ai_requests` table with one row per Claude call:
   - session, model, `stop_reason`
   - input, output, cache-read and cache-write tokens
@@ -42,7 +43,7 @@ Goal: know what each site costs to build, where time goes, and what breaks.
 - The data comes from the `usage` on each response.
 - **Per-session limits:** a daily token or cost cap, so one user (or a bot) can't run up the bill.
 
-### 2. Build pipeline timings and outcomes
+### 2. Build pipeline timings and outcomes ✅ done
 - One row per chat request:
   - how long each step took: Claude, sandbox reuse or create, npm install, dev server start, GitHub push
   - files changed
